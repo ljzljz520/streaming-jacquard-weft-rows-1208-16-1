@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>提花流式预览</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 16px; color: #222; }
+  .bar { display: flex; gap: 12px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
+  canvas { border: 1px solid #999; image-rendering: pixelated; cursor: crosshair; background: #eee; }
+  table { border-collapse: collapse; margin-top: 10px; }
+  td, th { border: 1px solid #bbb; padding: 4px 10px; font-size: 13px; }
+  .draft-tag { color: #b35; font-weight: 600; }
+  .final-tag { color: #272; font-weight: 600; }
+  #legend span { display: inline-block; width: 12px; height: 12px; margin-right: 4px; vertical-align: middle; }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <label>机台 <input id="loom" type="number" value="1" min="1" style="width:5em"></label>
+    <label>每格像素 <input id="cellpx" type="number" value="14" min="2" max="40" style="width:5em"></label>
+    <button id="refresh">刷新</button>
+    <span id="status"></span>
+  </div>
+  <canvas id="cloth"></canvas>
+  <div id="legend" style="margin-top:8px"></div>
+  <table>
+    <thead><tr><th>纬号</th><th>经格</th><th>色号</th><th>状态</th></tr></thead>
+    <tbody id="pick"></tbody>
+  </table>
+
+<script>
+const canvas = document.getElementById('cloth');
+const ctx = canvas.getContext('2d');
+let current = { width: 0, height: 0, mask: [] };
+
+async function getJSON(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error((await r.json()).error || r.status);
+  return r.json();
+}
+
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function render() {
+  const loom = document.getElementById('loom').value;
+  const px = parseInt(document.getElementById('cellpx').value, 10);
+  const img = await getJSON(`/api/render?loom=${loom}`);
+  const rgba = b64ToBytes(img.rgba);
+  const mask = b64ToBytes(img.mask);
+  current = { width: img.width, height: img.height, mask };
+  canvas.width = img.width * px;
+  canvas.height = img.height * px;
+  const imgData = ctx.createImageData(img.width, img.height);
+  imgData.data.set(rgba);
+  // 先 1:1 画到离屏，再放大，保证格边锐利。
+  const off = document.createElement('canvas');
+  off.width = img.width; off.height = img.height;
+  off.getContext('2d').putImageData(imgData, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(off, 0, 0, canvas.width, canvas.height);
+  // 未定稿纬行加描边，提示「雏形、未定稿」。
+  ctx.strokeStyle = '#b35';
+  ctx.lineWidth = 2;
+  for (const y of img.draft_rows) {
+    ctx.strokeRect(1, y * px + 1, canvas.width - 2, px - 2);
+  }
+  document.getElementById('status').textContent =
+    `${img.width} × ${img.height} 格` +
+    (img.draft_rows.length ? '，含未定稿纬行（红框/斜纹）' : '，全部定稿');
+  await loadUsage(loom);
+}
+
+async function loadUsage(loom) {
+  const u = await getJSON(`/api/usage?loom=${loom}`);
+  const el = document.getElementById('legend');
+  el.innerHTML = '分色用量（仅定稿）：' +
+    Object.entries(u.usage).map(([c, n]) => `<span data-c="${c}"></span>色号${c}: ${n}`).join('　') +
+    `　定稿 ${u.finalized_cells} 格` +
+    (u.draft_cells ? `　<span class="draft-tag">未定稿 ${u.draft_cells} 格（不计入）</span>` : '');
+  el.querySelectorAll('span[data-c]').forEach(s => {
+    const c = parseInt(s.dataset.c, 10);
+    s.style.background = pickColor(c);
+  });
+}
+
+function pickColor(c) {
+  const map = {1:'#dc3c3c',2:'#326edc',3:'#f0c846',4:'#3caa6e'};
+  if (map[c]) return map[c];
+  let h = (c * 2654435761) >>> 0;
+  return `rgb(${h & 255},${(h >> 8) & 255},${(h >> 16) & 255})`;
+}
+
+canvas.addEventListener('click', async (ev) => {
+  const rect = canvas.getBoundingClientRect();
+  const px = parseInt(document.getElementById('cellpx').value, 10);
+  const col = Math.floor((ev.clientX - rect.left) / px);
+  const weft = Math.floor((ev.clientY - rect.top) / px);
+  if (weft >= current.height || col >= current.width) return;
+  const loom = document.getElementById('loom').value;
+  const info = await getJSON(`/api/cell?loom=${loom}&weft=${weft}&col=${col}`);
+  const tr = document.createElement('tr');
+  const status = info.finalized
+    ? '<span class="final-tag">定稿</span>'
+    : '<span class="draft-tag">未定稿（预览）</span>';
+  tr.innerHTML =
+    `<td>${info.weft}</td><td>${info.col}</td>` +
+    `<td style="background:${pickColor(info.color)};color:#fff;text-align:center">${info.color}</td>` +
+    `<td>${status}</td>`;
+  document.getElementById('pick').prepend(tr);
+});
+
+document.getElementById('refresh').addEventListener('click', render);
+document.getElementById('loom').addEventListener('change', render);
+
+// SSE：纬行定稿/落布即触发重绘，实现边收边出图。
+const es = new EventSource('/api/events');
+es.onmessage = () => render();
+render();
+</script>
+</body>
+</html>
